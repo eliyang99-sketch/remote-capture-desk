@@ -17,7 +17,10 @@ def main():
     parser.add_argument("--smoke-test", action="store_true", help="启动界面后自动退出，不连接服务器")
     parser.add_argument("--capture-self-test", action="store_true", help="全新数据目录中运行离线抓包流程自检，不连接服务器")
     parser.add_argument("--screenshot", type=Path, help="保存应用窗口截图（无需服务器）")
+    parser.add_argument("--device-self-test", help="授权实验设备 IP，主动抓取控制面 ICMP，最长一分钟，仅用于独立测试目录")
     args = parser.parse_args()
+    if args.device_self_test and (not args.data_dir or args.capture_self_test or args.smoke_test):
+        parser.error("实机测试需单独指定 --data-dir")
     if args.capture_self_test and (not args.data_dir or args.smoke_test):
         parser.error("离线自检必须指定全新 --data-dir，且不能与 --smoke-test 同用")
     from capturedesk.diagnostics import install, record_exception, watch_gui
@@ -45,6 +48,9 @@ def main():
     if args.capture_self_test:
         from capturedesk.selftest import start
         selftest_timer = start(window, app)
+    if args.device_self_test:
+        from capturedesk.device_test import start
+        selftest_timer = start(window,app,args.device_self_test)
     if args.screenshot:
         QTimer.singleShot(500, lambda: window.grab().save(str(args.screenshot)))
     if args.smoke_test:

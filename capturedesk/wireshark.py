@@ -72,6 +72,22 @@ def spawn(executable, capture):
     if not capture.is_file():
         raise FileNotFoundError("抓包文件不存在，可能已移动或删除")
     args = [str(executable), "-r", str(capture)]
+    return _spawn(executable,args,subprocess.DEVNULL)
+
+
+def run_external(executable,args):
+    process = _spawn(executable,[str(executable),*args],subprocess.PIPE)
+    try:
+        _,err = process.communicate(timeout=300)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise TimeoutError("合并超过 5 分钟，已停止")
+    if process.returncode:
+        raise RuntimeError("mergecap 失败 "+err.decode("utf8",errors="replace")[-800:])
+
+
+def _spawn(executable,args,stderr):
     with _launch_lock:
         kernel = None
         previous = None
@@ -90,7 +106,7 @@ def spawn(executable, capture):
         try:
             return subprocess.Popen(args, cwd=str(executable.parent), env=external_environment(),
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
+                                    stderr=stderr,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         finally:
             if kernel is not None:

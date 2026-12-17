@@ -21,6 +21,8 @@ from PySide6.QtWidgets import (
 )
 
 from .controller import Controller
+from . import library_ui, library, joint
+from .safety import environment, diagnostics, tools_report
 from .credentials import Credentials
 from .models import CaptureOptions, Secrets, Server, Task, identifier, safe_name
 from .remote import HostKeys, Remote
@@ -322,6 +324,9 @@ class MainWindow(QMainWindow):
         self.deleted_task_ids = set()
         self.preview_busy = False
         for task in self.tasks.values():
+            if task.state=="等待同批" and not task.pending_cleanup():
+                task.state="已取消"
+                self.store.save_task(task)
             if task.pending_cleanup() or task.state in {"连接中", "检查环境", "启动中", "抓包中", "停止中", "下载中", "重新连接", "清理中"}:
                 task.state = "状态未知" if task.remote_dir else "失败"
                 if not task.remote_dir:
@@ -344,10 +349,12 @@ class MainWindow(QMainWindow):
         row.addWidget(button("添加服务器", self.add_server))
         row.addWidget(button("编辑 / 凭据", self.edit_server))
         row.addWidget(button("删除服务器", self.delete_server))
+        row.addWidget(button("环境检测", self.check_environment))
         row.addStretch()
         left.addLayout(row)
         self.server_table = table(["选择", "名称", "地址", "用户", "网卡", "权限"])
         self.server_table.cellDoubleClicked.connect(lambda *_: self.edit_server())
+        library_ui.install(self,row,left)
         left.addWidget(self.server_table)
         left.addWidget(QLabel("勾选要抓包的服务器，最多 10 台。双击可编辑配置。"))
         split.addWidget(server_group)
@@ -379,6 +386,7 @@ class MainWindow(QMainWindow):
         for label, data in (("全部", "any"), ("TCP", "tcp"), ("UDP", "udp"), ("ICMP", "icmp"), ("ICMPv6", "icmp6")):
             self.protocol.addItem(label, data)
         self.bpf = QLineEdit()
+        self.bpf.textEdited.connect(lambda text: self.unsupported.discard("linux") if text.strip() else None)
         self.bpf.setPlaceholderText("host 10.0.0.1 and port 443")
         for label, field in (("最长时长", self.duration), ("大小保护阈值", self.size), ("包数上限", self.count),
                              ("过滤方式", self.mode), ("IP", self.filter_host), ("端口", self.filter_port),
@@ -410,6 +418,7 @@ class MainWindow(QMainWindow):
         split.addWidget(config_group)
         split.setSizes([750, 480])
         self.mode.currentIndexChanged.connect(self.filter_mode)
+        self.mode.activated.connect(lambda *_:self.unsupported.discard("linux"))
         self.filter_mode()
         output = QHBoxLayout()
         output.addWidget(QLabel("保存目录"))
@@ -418,6 +427,9 @@ class MainWindow(QMainWindow):
         output.addWidget(self.output, 1)
         output.addWidget(button("选择目录", self.choose_output))
         self.start_button = button("预览并开始抓包", self.start_preview, True)
+        self.strict_batch=QCheckBox("全部就绪后启动")
+        self.strict_batch.setToolTip("未勾选时跳过预检失败设备。勾选后等待全部准备完成，最长 120 秒。")
+        output.addWidget(self.strict_batch)
         output.addWidget(self.start_button)
         layout.addLayout(output)
         tasks_group, task_layout = section("3  抓包任务与历史")
@@ -425,7 +437,7 @@ class MainWindow(QMainWindow):
         for text, handler in (("停止所选", self.stop_selected), ("停止全部", self.stop_all),
                               ("恢复连接 / 重试下载", self.resume_selected), ("打开目录", self.open_folder),
                               ("Wireshark 打开", self.open_wireshark), ("设置 Wireshark", self.configure_wireshark),
-                              ("删除所选历史", self.delete_history)):
+                              ("合并分析", self.merge_selected), ("删除所选历史", self.delete_history)):
             actions.addWidget(button(text, handler))
         actions.addStretch()
         task_layout.addLayout(actions)
@@ -440,6 +452,10 @@ class MainWindow(QMainWindow):
         task_layout.addWidget(self.details)
         layout.addWidget(tasks_group, 2)
         self.statusBar().showMessage("就绪 · RGOS 停止、取回后自动清理本任务远端文件；Linux 保留文件")
+        self.pending_label = QLabel()
+        self.pending_label.setStyleSheet("color:#b54708;font-weight:bold")
+        self.statusBar().addPermanentWidget(self.pending_label)
+        self.statusBar().addPermanentWidget(button("导出诊断包", self.export_diagnostics))
         self.statusBar().addPermanentWidget(button("诊断日志", self.open_diagnostics))
         self.render_servers()
         self.render_tasks()
@@ -553,10 +569,12 @@ class MainWindow(QMainWindow):
             item.setCheckState(Qt.CheckState.Checked if server.id in checked else Qt.CheckState.Unchecked)
             item.setData(Qt.ItemDataRole.UserRole, server.id)
             self.server_table.setItem(row, 0, item)
-            texts = [server.name+(" [RGOS]" if server.device_type == "rgos" else ""), f"{server.host}:{server.port}", server.username, server.interface,
+            texts = [(("["+self.groups[server.id]+"] ") if self.groups.get(server.id) else "")+server.name+(" [RGOS]" if server.device_type == "rgos" else ""), f"{server.host}:{server.port}", server.username, server.interface,
                      {"direct": "直接", "sudo": "免密 sudo", "sudo_password": "密码 sudo"}[server.privilege]]
             for col, text in enumerate(texts, 1):
                 self.server_table.setItem(row, col, QTableWidgetItem(text))
+
+        library_ui.filter_rows(self)
 
     def add_server(self):
         dialog = ServerDialog(self)
@@ -578,7 +596,7 @@ class MainWindow(QMainWindow):
 
     def protected_task(self, task):
         return (task.pending_cleanup() or task.id in self.controller.active_ids()
-                or task.state not in {"完成", "完成（抓包异常）", "失败", "下载失败", "取回失败，远端已清理"})
+                or task.state not in {"完成", "完成（抓包异常）", "未启动", "已取消", "失败", "下载失败", "取回失败，远端已清理"})
 
     def delete_server(self):
         row = self.server_table.currentRow()
@@ -685,6 +703,7 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 QMessageBox.warning(dialog, "过滤条件错误", str(exc))
                 return
+            self.unsupported.discard("rgos")
             self.device_filters = values
             self.device_summary.setText((cfg["filter_cli"] or "全部报文")+"\n设备停止后取回，并清理本任务文件及配置。")
             dialog.accept()
@@ -719,6 +738,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "无法开始", str(exc))
             return
         self.start_button.setEnabled(False)
+        self.strict_batch.setEnabled(False)
         self.preview_busy = True
         self.statusBar().showMessage("正在连接服务器并解析实际过滤条件…")
         results = []
@@ -727,13 +747,18 @@ class MainWindow(QMainWindow):
             results.append(result if result else (None, None, None, error))
             if len(results) == len(entries):
                 self.start_button.setEnabled(True)
+                self.strict_batch.setEnabled(True)
                 self.preview_busy = False
-                self.preview_dialog(results, options, directory)
+                if not self.controller.draining.is_set():
+                    self.preview_dialog(results, options, directory)
 
+        blocked = set(self.unsupported)
         for server, secrets in entries:
             def work(s=server, sec=secrets):
                 remote = remote_for(s, sec, self.host_keys)
                 try:
+                    if s.device_type in blocked:
+                        raise ValueError("模板不支持该设备的等价过滤，请单独设置过滤条件")
                     remote.connect()
                     info = remote.inspect()
                     if s.interface not in info["interfaces"]:
@@ -774,7 +799,10 @@ class MainWindow(QMainWindow):
                                     for s, _, expr, error in results))
         layout.addWidget(text)
         valid = [item for item in results if not item[3]]
-        layout.addWidget(QLabel(f"将启动 {len(valid)} 台服务器；连接失败的服务器跳过。启动时再次校验过滤表达式与磁盘空间。"))
+        strict=self.strict_batch.isChecked()
+        if strict and len(valid)!=len(results):
+            valid=[]
+        layout.addWidget(QLabel(f"将启动 {len(valid)} 台设备 · "+("全部准备完成后并行发令，不保证精确同步" if strict else "预检失败的设备跳过")))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("开始抓包")
         buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(bool(valid))
@@ -782,21 +810,30 @@ class MainWindow(QMainWindow):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        if dialog.exec() != QDialog.DialogCode.Accepted or not valid:
             return
         batch = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + identifier()[:8]
+        recent = [s.id for s,_,_,_ in valid]+self.store.setting("recent",[])
+        self.store.set_setting("recent",list(dict.fromkeys(recent))[:10])
+        group=joint.ReadyGroup(len(valid)) if strict else None
         for server, secrets, expression, _ in valid:
             task_options = CaptureOptions(**asdict(options))
             approved = task_options.device.pop('approved_takeovers', {}).get(server.id)
             if approved:
                 task_options.device['approved_backup'] = approved
+            elif server.device_type=="rgos":
+                task_options.device["preview_clear"] = True
             task = Task.create(server, task_options, batch, str(directory / batch / safe_name(server.name)))
             task.effective_filter = expression
             try:
                 self.tasks[task.id] = task
                 self.store.save_task(task)
-                self.controller.submit(Task(**asdict(task)), secrets)
+                if group:
+                    self.controller.submit(Task(**asdict(task)),secrets,group=group)
+                else:
+                    self.controller.submit(Task(**asdict(task)),secrets)
             except Exception as exc:
+                if group:group.cancel()
                 task.state, task.error = "失败", str(exc)
                 self.store.save_task(task)
         self.render_tasks()
@@ -817,7 +854,10 @@ class MainWindow(QMainWindow):
         self.task_table.blockSignals(True)
         ordered = sorted(self.tasks.values(), key=lambda t: t.created_at, reverse=True)
         self.task_table.setRowCount(len(ordered))
-        reasons = {"manual": "手动停止", "duration": "到达时长", "size": "到达大小阈值", "packet_count": "到达包数", "error": "tcpdump 异常", "forced": "强制结束", "running": ""}
+        active = self.controller.active_ids()
+        pending = sum(1 for t in ordered if t.id not in active and (t.pending_cleanup() or t.state in ("状态未知","下载失败")))
+        self.pending_label.setText(f"{pending} 项待恢复或清理，请选择任务恢复连接" if pending else "")
+        reasons = {"exit":"退出停止","abnormal":"异常停止","manual": "手动停止", "duration": "到达时长", "size": "到达大小阈值", "packet_count": "到达包数", "error": "tcpdump 异常", "forced": "强制结束", "running": ""}
         for row, task in enumerate(ordered):
             values = [f"{task.server['name']} / {task.batch}", task.state, f"{task.elapsed} 秒", f"{task.size / 1024 / 1024:.2f} MiB",
                       f"{task.progress}%", task.error or reasons.get(task.reason, task.reason)]
@@ -829,6 +869,8 @@ class MainWindow(QMainWindow):
                     self.task_table.setItem(row, col, item)
                 elif item.text() != text:
                     item.setText(text)
+                if col == 1:
+                    item.setForeground(QColor("#b54708" if task.pending_cleanup() and task.id not in active else "#153563"))
                 if item.data(Qt.ItemDataRole.UserRole) != task.id:
                     item.setData(Qt.ItemDataRole.UserRole, task.id)
                 if item.isSelected() != (task.id in selected):
@@ -842,10 +884,10 @@ class MainWindow(QMainWindow):
             self.details.clear()
             return
         t = tasks[0]
-        device = (f"\n设备停止：{t.device.get('stopped', False)} / 取回：{t.device.get('transfer', 'pending')} / 清理：{t.device.get('cleanup', 'pending')}" if t.device else "")
+        device = (f"\n设备停止：{t.device.get('stopped', False)} / 取回：{t.device.get('transfer', 'pending')} / 清理：{t.device.get('cleanup', 'pending')}" if t.server.get("device_type")=="rgos" else "")
         if t.device.get('takeover'):
             device += f"\n旧配置恢复：{t.device['takeover'].get('phase')} / 备份：{t.device['takeover'].get('backup_file','尚未写入')}"
-        self.details.setPlainText(f"任务：{t.id}\n过滤：{t.effective_filter or '无'}\n远端：{t.remote_dir}\n本地：{t.local_file or t.local_dir}\nSHA-256：{t.sha256 or '尚未校验'}{device}\n{t.error}")
+        self.details.setPlainText(library.stats(t)+"\n"+joint.timing(t)+f"\n任务：{t.id}\n过滤：{t.effective_filter or '无'}\n远端：{t.remote_dir}\n本地：{t.local_file or t.local_dir}\nSHA-256：{t.sha256 or '尚未校验'}{device}\n{t.error}")
 
     def stop_selected(self):
         for task in self.selected_tasks():
@@ -868,7 +910,7 @@ class MainWindow(QMainWindow):
     def resume_one(self, task, stop=False):
         if task.id in self.controller.active_ids():
             return
-        if task.device and task.device.get("cleanup") == "done":
+        if task.server.get("device_type")=="rgos" and task.device.get("cleanup") == "done":
             QMessageBox.information(self, "设备任务已清理", "此任务远端内容已经清理，请直接打开本地文件或发起新任务。")
             return
         if not task.remote_dir:
@@ -899,6 +941,42 @@ class MainWindow(QMainWindow):
         path = self.store.root / "diagnostics"
         path.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def merge_selected(self):
+        tasks=self.selected_tasks()
+        if len(tasks)<2 or not all(t.local_file for t in tasks):
+            return QMessageBox.information(self,"合并分析","按 Ctrl 或 Shift 选择至少两个已下载的任务。")
+        offsets=[t.device.get("clock_offset") for t in tasks if t.device.get("clock_offset") is not None]
+        if offsets and max(offsets)-min(offsets)>2:
+            msg=f"设备时钟偏差相差约 {max(offsets)-min(offsets):.1f} 秒。合并保留原始时间戳，跨设备顺序可能不准确。继续合并？"
+            if QMessageBox.warning(self,"设备时钟不同步",msg,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:
+                return
+        executable=find_wireshark(self.store.setting("wireshark")) or self.configure_wireshark()
+        if not executable:return
+        folder=Path(self.output.text()).expanduser()
+        if not folder.is_absolute():
+            return QMessageBox.warning(self,"合并分析","请选择绝对保存路径")
+        if getattr(self,"merging",False):return
+        self.merging=True
+        self.statusBar().showMessage("正在核验源文件并合并…")
+        def done(path,error):
+            self.merging=False
+            self.statusBar().showMessage("合并失败" if error else "合并完成")
+            if error:
+                QMessageBox.warning(self,"合并失败",error)
+                return
+            box=QMessageBox(self)
+            box.setWindowTitle("合并完成")
+            box.setText("已保留原始时间戳，接口 ID 对照表见同目录报告。\n"+path)
+            launch=box.addButton("Wireshark 打开",QMessageBox.ButtonRole.AcceptRole)
+            browse=box.addButton("打开目录",QMessageBox.ButtonRole.ActionRole)
+            box.addButton("关闭",QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is browse:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
+            if box.clickedButton() is launch:
+                self.background(lambda:open_capture(executable,path),lambda msg,err:self.statusBar().showMessage(err or msg))
+        self.background(lambda:joint.merge(tasks,folder,executable),done)
 
     def open_wireshark(self):
         tasks = self.selected_tasks()
@@ -945,13 +1023,80 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Wireshark 路径已保存")
         return executable
 
-    def closeEvent(self, event):
-        if self.controller.active_ids() or self.preview_busy:
-            result = QMessageBox.question(self, "退出工具", "退出后，本地监控和下载会暂停。远端抓包仍按保护上限停止；重新打开后可恢复连接并下载。\n\n确定退出？",
-                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-            if result != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
+    def export_diagnostics(self):
+        path, _ = QFileDialog.getSaveFileName(self, "导出脱敏诊断包", "CaptureDesk-"+identifier()[:8]+".zip", "ZIP (*.zip)")
+        if path:
+            try:
+                diagnostics(path,self.store)
+                self.statusBar().showMessage("已导出诊断摘要，不含配置、报文及原始日志")
+            except Exception as exc:
+                QMessageBox.warning(self,"导出失败",str(exc))
+
+    def check_environment(self):
+        selected = [s for i,s in enumerate(self.servers) if self.server_table.item(i,0).checkState()==Qt.CheckState.Checked]
+        if len(selected)>10:
+            return QMessageBox.warning(self,"环境检测","最多勾选 10 台设备")
+        dialog = QDialog(self)
+        dialog.setWindowTitle("环境检测")
+        dialog.resize(760,540)
+        view = QTextEdit()
+        view.setReadOnly(True)
+        QVBoxLayout(dialog).addWidget(view)
+        view.setPlainText(tools_report(self.store.setting("wireshark"))+"\n"+("正在检测…" if selected else "勾选设备后可检测远端环境"))
+        opts = self.options(False)
+        for server in selected:
+            def probe(s=server,sec=self.credentials.get(server.id)):
+                remote = remote_for(s,sec,self.host_keys)
+                try:
+                    return environment(remote,opts)
+                except Exception as exc:
+                    return "检测失败  "+sec.redact(str(exc))
+                finally:
+                    remote.close()
+            def done(result,error,name=server.name):
+                view.setPlainText(view.toPlainText()+"\n\n【"+name+"】\n"+(result or error))
+            self.background(probe,done,dialog)
+        dialog.exec()
+
+    def finish_exit(self):
+        active = self.controller.active_ids()
+        waiting = self.exit_devices & active
+        if waiting:
+            self.statusBar().showMessage("安全退出中  "+"  ".join(self.tasks[i].server["name"]+" "+self.tasks[i].state for i in waiting))
+            QTimer.singleShot(200,self.finish_exit)
+            return
+        self.exit_ready = True
+        issues = [t for t in self.store.tasks() if t.id in self.exit_devices and t.state not in ("完成","已取消")]
+        if issues:
+            QMessageBox.warning(self,"退出前请核对任务","\n".join(t.server["name"]+" "+t.state+" "+t.error for t in issues))
+        self.close()
+
+    def closeEvent(self,event):
+        if self.controller.draining.is_set() and not getattr(self,"exit_ready",False):
+            event.ignore()
+            return
+        active = self.controller.active_ids()
+        if not getattr(self,"exit_ready",False) and (active or self.preview_busy):
+            self.exit_devices = {i for i in active if i in self.tasks and self.tasks[i].server.get("device_type")=="rgos"}
+            prompt = QMessageBox(self)
+            prompt.setWindowTitle("退出工具")
+            messages = []
+            if self.exit_devices:
+                messages.append("RGOS 将停止抓包，等待取回、校验、清理和旧配置恢复。取回失败仍按原策略清理；失联任务需重启后恢复。")
+            if active-self.exit_devices:
+                messages.append("Linux 将暂停本地监控和下载，远端按保护上限停止，重启后可恢复下载。")
+            if self.preview_busy:
+                messages.append("未启动的预览将取消。")
+            prompt.setText("\n".join(messages))
+            yes = prompt.addButton("停止并取回后退出" if self.exit_devices else "退出", QMessageBox.ButtonRole.AcceptRole)
+            prompt.setDefaultButton(prompt.addButton("取消退出", QMessageBox.ButtonRole.RejectRole))
+            prompt.exec()
+            event.ignore()
+            if prompt.clickedButton() is yes:
+                self.controller.begin_exit()
+                self.centralWidget().setEnabled(False)
+                QTimer.singleShot(0,self.finish_exit)
+            return
         self.closing.set()
         self.dispatch_timer.stop()
         self.controller.close()

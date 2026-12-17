@@ -38,8 +38,9 @@ def parse_status(text):
     filename = re.search(r"Filename:\s*(\S+)", text)
     started = re.search(r"^\s*Start time:\s*(.+)$", text, re.M)
     packets = re.search(r"Write file packet count:\s*(\d+)", text)
-    return dict(running=match[1].lower() != "stopped", file=filename[1] if filename else "",
-                started=started[1].strip() if started else "", packets=int(packets[1]) if packets else 0,
+    reason = re.search(r"Stopped reason:[ \t]*([^\r\n]+)", text)
+    return dict(stop_reason=reason[1].strip() if reason else "", running=match[1].lower() != "stopped", file=filename[1] if filename else "",
+                count_available=bool(packets), started=started[1].strip() if started else "", packets=int(packets[1]) if packets else 0,
                 rules=set(re.findall(r"^\s*Capture rules ([^:\s]+):", text, re.M)),
                 points=set(re.findall(r"^\s*Capture point ([^:\s]+):", text, re.M)), raw=text)
 
@@ -154,11 +155,21 @@ class RgosRemote:
 
     def help(self, command):
         self.channel.send(command+" ?")
-        time.sleep(.25)
         result = b""
-        while self.channel.recv_ready():
+        deadline = time.monotonic()+10
+        while time.monotonic()<deadline:
+            if not self.channel.recv_ready():
+                time.sleep(.03)
+                continue
             result += self.channel.recv(65535)
-            time.sleep(.03)
+            if b"--More--" in result:
+                result = result.replace(b"--More--", b"")
+                self.channel.send(" ")
+            elif (self.prompt+command).encode() in result:
+                break
+        else:
+            self.cli_uncertain = True
+            raise TimeoutError("设备命令帮助未完整返回 "+command)
         self.channel.send("\x15\n")
         self.read(10)
         return clean(result.decode(errors="replace"))
@@ -184,6 +195,7 @@ class RgosRemote:
         caps["source_ips"] = self.source_ips()
         self.capabilities = caps
         status = self.current()
+        caps["master"] = bool(re.search(r"(?m)^\s*Role:\s*master\s*$",status["raw"]))
         return dict(interfaces=interfaces+["control-plane"], capabilities=caps, version=version,
                     status=status,
                     conflict=status["running"] or bool(status["file"] or status["points"] or status["rules"]))
@@ -199,7 +211,7 @@ class RgosRemote:
     def validate_identity(self, task):
         d = task.device
         name = "cd"+task.id[:8]
-        if (not re.fullmatch(r"[0-9a-f]{32}", task.id) or d.get("file") != self.server.remote_base+name+".pcap"
+        if (not re.fullmatch(r"[0-9a-f]{32}", task.id) or d.get("file") != self.server.remote_base+("1-" if d.get("master_file") else "")+name+".pcap"
                 or d.get("rule") != name or d.get("point") != name):
             raise ValueError("任务远端标识无效，禁止执行设备操作")
 
@@ -207,10 +219,14 @@ class RgosRemote:
         self.validate_identity(task)
         d = task.device
         status = self.current()
+        if (d.get("configuring") == "file" and not d.get("launch_intent") and
+                status["file"] == d.get("alternate") == self.server.remote_base+"1-cd"+task.id[:8]+".pcap"):
+            task.remote_dir = d["file"] = status["file"]
+            d["master_file"] = True
         if status["file"] and status["file"] != d["file"]:
-            raise RuntimeError("设备抓包文件已被外部配置替换，禁止接管")
+            raise RuntimeError(f"设备抓包文件已被外部配置替换，禁止接管 {d['file']} → {status['file']}")
         if status["rules"] - {d["rule"]} or status["points"] - {d["point"]}:
-            raise RuntimeError("发现人工规则/抓包点，禁止接管")
+            raise RuntimeError(f"发现非本任务规则或抓包点，禁止接管 {status['rules']} / {status['points']}")
         if status["running"] and (status["file"] != d["file"] or d["point"] not in status["points"]):
             raise RuntimeError("无法确认运行任务归属")
         if status["file"] and d.get("started_identity") and (status["started"] or status["running"]) and status["started"] != d["started_identity"]:
@@ -222,6 +238,8 @@ class RgosRemote:
         if options.device.get('approved_backup') and not info['conflict']:
             raise ValueError('预览中的旧配置已变化，请重新预览确认')
         if info["conflict"]:
+            if options.device.get("preview_clear"):
+                raise ValueError("预览后新增抓包配置，请重新预览确认")
             if not options.device.get("takeover"):
                 raise ValueError("设备已有抓包或人工配置；可勾选临时接管，备份后抓包并恢复旧配置")
             previous = rgos_backup.snapshot(info['status'])
@@ -229,6 +247,9 @@ class RgosRemote:
             approved = options.device.get('approved_backup')
             if approved and rgos_backup.signature(previous) != rgos_backup.signature(approved):
                 raise ValueError('旧配置在预览后发生变化，请重新预览确认')
+            if info["capabilities"].get("master") and previous["file"] and not re.fullmatch(
+                    re.escape(self.server.remote_base)+r"1-[A-Za-z0-9_.-]+",previous["file"]["path"]):
+                raise ValueError("主设备旧文件前缀不明确，禁止接管")
             cfg['previous'] = previous
         if self.server.interface not in info["interfaces"]:
             raise ValueError("所选接口不存在")
@@ -258,12 +279,61 @@ class RgosRemote:
             task.device = {}
             task.remote_dir = ""
             raise ValueError("远端同名文件已存在，拒绝覆盖或清理")
+        if info["capabilities"].get("master"):
+            alternate = self.server.remote_base+"1-"+name+".pcap"
+            if self.path_info(alternate) is not None:
+                task.device = {}
+                raise ValueError("主设备同名文件已存在")
+            task.device["alternate"] = alternate
         if cfg.get('previous'):
             previous = cfg.pop('previous')
-            if name in previous['rules'] or name in previous['points']:
+            if name in previous['rules'] or name in previous['points'] or (previous['file'] and previous['file']['path'] in (task.device['file'], task.device.get('alternate'))):
                 task.device = {}
                 raise ValueError('旧配置与本任务名称冲突，请重新预览')
             task.device['takeover'] = dict(previous=previous, raw=info['status']['raw'], phase='backup_pending')
+
+    def free_kib(self):
+        capacity = self.command("show file systems")
+        match = re.search(r"^\s*\d+\s+(\d+)\s+disk\s+rw\s+"+re.escape(self.server.remote_base)+r"\s*$", capacity, re.M)
+        if not match:
+            raise ValueError("设备未报告可用容量")
+        return int(match[1])
+
+    def probe_return(self):
+        import tempfile
+        from .safety import device_lock
+        guard = device_lock(self)
+        try:
+            if not re.search(r"(?m)^\s*redirect\s+", self.help("show clock |")):
+                return "未验证，设备未提供安全的时钟输出重定向"
+            path = "tmp:cd"+uuid.uuid4().hex[:8]+".txt"
+            if self.path_info(path) is not None:
+                raise ValueError("临时文件冲突")
+            self.command("show clock | redirect "+path)
+            digest = self.old_digest(path)
+            if not digest:
+                raise ValueError("测试文件未生成")
+            try:
+                with tempfile.TemporaryDirectory() as folder:
+                    name = uuid.uuid4().hex+".txt"
+                    up = tftp.Upload(frozenset(self.source_ips()),name,Path(folder)/name,limit=4096)
+                    self.receiver.register(up)
+                    try:
+                        self.command(f"copy {path} tftp://{self.receiver.address[0]}/{name}",timeout=15)
+                        if not up.done.wait(5) or up.error or not up.size or hashlib.md5(up.path.read_bytes()).hexdigest()!=digest:
+                            raise ValueError("未收到完整测试文件")
+                    finally:
+                        self.receiver.unregister(up)
+            finally:
+                self.ensure_connected()
+                if self.old_digest(path)!=digest:
+                    raise ValueError("测试文件变化，拒绝清理 "+path)
+                self.command("delete "+path)
+                if self.path_info(path) is not None:
+                    raise ValueError("请核对测试文件 "+path)
+            return "时钟测试文件传输校验通过"
+        finally:
+            guard.unlock()
 
     def configure(self, task, persist):
         d, cfg = task.device, task.device["config"]
@@ -287,6 +357,10 @@ class RgosRemote:
             persist()
             self.check_owner(task)
             self.command(cmd)
+            if kind=="file" and d.get("alternate") and self.current()["file"]==d["alternate"]:
+                task.remote_dir = d["file"] = d["alternate"]
+                d["master_file"] = True
+                persist()
             status = self.check_owner(task)
             if ((kind == "file" and status["file"] != d["file"])
                     or (kind == "rule" and d["rule"] not in status["rules"])
@@ -311,14 +385,27 @@ class RgosRemote:
         # An automatic stop still needs an explicit, scoped stop confirmation.
         if status["file"] == task.device["file"]:
             self.command("packet capture stop")
-        if self.check_owner(task)["running"]:
+        final = self.check_owner(task)
+        if final.get("count_available"):
+            task.device["packets_seen"] = final["packets"]
+        if final["running"]:
             raise RuntimeError("设备尚未确认停止")
         task.device["stopped"] = True
 
     def file_info(self, task):
-        path = task.device["file"]
+        return self.path_info(task.device["file"])
+
+    def old_digest(self, path):
+        if self.path_info(path) is None:
+            return None
+        found = re.findall(r"(?m)^[ \t]*([0-9a-fA-F]{32})[ \t]*$", self.command("verify "+path))
+        if len(found) != 1:
+            raise ValueError("旧文件 MD5 无法确认，禁止接管 "+path)
+        return found[0].lower()
+
+    def path_info(self, path):
         text = self.command("dir "+path, check=False)
-        if re.search(r"(?i)not exist|not found|no such|doesn't exist", text):
+        if re.search(r"(?i)file (?:does not exist|not found|doesn't exist)|no such file|dir failed.*not exist", text):
             return None
         matches = re.findall(r"^\s*\d+\s+[-rwx]+\s+(\d+(?:\.\d+)?)([BkKM]?)\s+.*\s"+re.escape(path.split(":",1)[1])+r"\s*$", text, re.M)
         if not matches:
@@ -352,21 +439,27 @@ class RgosRemote:
                 break
             self.acquire_receiver()
             self.check_owner(task)
+            task.state = "下载中"
             name = uuid.uuid4().hex+".pcap"
             part = folder/(task.id+"."+uuid.uuid4().hex+".part")
             upload = tftp.Upload(sources, name, part)
             receiver = self.receiver
             receiver.register(upload)
             try:
+                started = time.monotonic()
                 response = self.command(f"copy {task.device['file']} tftp://{receiver.address[0]}/{name}",
                                         timeout=max(1, min(27, deadline-time.monotonic())))
                 task.device["copy_result"] = response[-2000:]
                 while not upload.done.wait(.1):
+                    task.device["download_bps"] = upload.size/max(.001,time.monotonic()-started)
                     progress(min(99, int(upload.size/max(1,size)*100)))
                     if cancelled() or time.monotonic() >= deadline:
                         raise TimeoutError("取回超时或已取消")
                 if upload.error:
                     raise RuntimeError(upload.error)
+                task.device["download_bps"] = upload.size/max(.001,time.monotonic()-started)
+                task.state = "校验中"
+                progress(99)
                 lengths = re.findall(r"(?i)(\d+)\s+bytes\s+(?:copied|transferred|copy)", response)
                 exact = metadata["exact"] if metadata["exact"] is not None else (int(lengths[-1]) if lengths else None)
                 if (exact is not None and upload.size != exact) or hashlib.md5(part.read_bytes()).hexdigest() != expected:
@@ -449,10 +542,13 @@ class RgosRemote:
         takeover['phase'] = 'backed_up'
         persist()
         if previous['file']:
-            response = self.command('verify '+previous['file']['path'],check=False)
-            match = re.search(r'\b[0-9a-fA-F]{32}\b',response)
-            takeover['previous_md5'] = match[0].lower() if match else None
+            takeover['previous_md5'] = self.old_digest(previous['file']['path'])
+            takeover['file_checked'] = True
             persist()
+        if rgos_backup.snapshot(self.current()) != previous:
+            raise RuntimeError("旧配置在备份期间变化，已取消接管")
+        takeover['phase'] = 'removing'
+        persist()
         for name in sorted(previous['points']):
             rgos_backup.validate_subset(rgos_backup.snapshot(self.current()),previous)
             takeover['phase'] = 'removing';persist()
@@ -492,7 +588,16 @@ class RgosRemote:
         # The original raw snapshot must independently reconstruct the persisted restore plan.
         if rgos_backup.signature(rgos_backup.snapshot(parse_status(d['takeover']['raw']))) != rgos_backup.signature(previous):
             raise ValueError('旧配置备份不一致，禁止自动恢复')
+        if d["takeover"]["phase"] in ("backup_pending","backed_up") and not d.get("launch_intent"):
+            if rgos_backup.snapshot(self.current()) != previous:
+                raise RuntimeError("备份阶段旧配置已被修改，未执行接管，禁止自动恢复")
+            d["cleanup"] = "done"
+            d["takeover"]["phase"] = "untouched"
+            persist()
+            return
         status = self.current()
+        if d.get("configuring")=="file" and status["file"]==d.get("alternate"):
+            self.check_owner(task)
         if status['running']:
             self.stop(task)
         status, _ = self.previous_remaining(task)
@@ -512,8 +617,11 @@ class RgosRemote:
             self.command('delete '+d['file'])
         if self.file_info(task) is not None:
             raise RuntimeError('本任务文件删除未确认')
+        task.state = "恢复中"
         d['takeover']['phase'] = 'restoring';persist()
         for kind,name,command in rgos_backup.restore_commands(previous):
+            if kind=="file" and d.get("alternate"):
+                command = command.replace(self.server.remote_base+"1-",self.server.remote_base,1)
             _,current = self.previous_remaining(task)
             exists = current['file'] is not None if kind == 'file' else name in current[kind+'s']
             if not exists:
@@ -522,9 +630,8 @@ class RgosRemote:
         restored = rgos_backup.snapshot(self.current())
         if rgos_backup.signature(restored) != rgos_backup.signature(previous):
             raise RuntimeError('旧配置恢复校验未通过，请恢复连接重试')
-        if d['takeover'].get('previous_md5'):
-            response = self.command('verify '+previous['file']['path'])
-            if d['takeover']['previous_md5'] not in response.lower():
+        if d['takeover'].get('file_checked') or d['takeover'].get('previous_md5'):
+            if self.old_digest(previous['file']['path']) != d['takeover']['previous_md5']:
                 raise RuntimeError('旧抓包文件校验发生变化，请检查设备')
         d['takeover']['phase'] = 'restored'
         d['cleanup'] = 'done';persist()

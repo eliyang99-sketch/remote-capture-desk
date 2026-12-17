@@ -321,3 +321,18 @@ def test_delete_metadata_rollback_on_save_failure(tmp_path, monkeypatch):
     with pytest.raises(OSError): store.remove_records('tasks', {t.id})
     assert store.tasks()[0].id == t.id
     assert Store(tmp_path).tasks()[0].id == t.id
+
+@pytest.mark.parametrize("failure",[True,False])
+def test_joint_controller(tmp_path,failure):
+    from capturedesk.joint import ReadyGroup
+    group=ReadyGroup(2)
+    controller=Controller(Store(tmp_path),None,lambda _:None,FakeRemote)
+    a,b=task(tmp_path),task(tmp_path)
+    if failure:b.server["host"]="fail"
+    controller.submit(a,Secrets(),group=group)
+    controller.submit(b,Secrets(),group=group)
+    wait_idle(controller)
+    assert (a.id in FakeRemote.started)==(not failure)
+    assert (b.id in FakeRemote.started)==(not failure)
+    assert (a.state=="完成")== (not failure)
+    controller.close()

@@ -107,7 +107,8 @@ def restore_commands(config):
 
 def validate_subset(current, expected):
     if current['file'] is not None and current['file'] != expected['file']:
-        raise RuntimeError('接管期间设备文件配置发生外部变化，已停止自动处理')
+        raise RuntimeError(f"文件配置变化 {expected['file']} → {current['file']}，已停止自动处理")
     for kind in ('rules','points'):
-        if any(name not in expected[kind] or value != expected[kind][name] for name,value in current[kind].items()):
-            raise RuntimeError('接管期间旧配置发生外部变化，已停止自动处理')
+        for name, value in current[kind].items():
+            if expected[kind].get(name) != value:
+                raise RuntimeError(f"接管期间 {kind} {name} 发生外部变化 {expected[kind].get(name)} → {value}，已停止自动处理")

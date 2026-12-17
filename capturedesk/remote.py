@@ -216,6 +216,7 @@ class Remote:
             raise RuntimeError("本地目标文件已存在且校验不匹配，拒绝覆盖；请手动移走该文件后重试")
         digest = hashlib.sha256()
         count = 0
+        started = time.monotonic()
         # Retry from zero: a partial download never masquerades as a complete pcap.
         with self.sftp.file(remote, "rb") as source, part.open("wb") as target:
             while True:
@@ -227,6 +228,7 @@ class Remote:
                 target.write(chunk)
                 digest.update(chunk)
                 count += len(chunk)
+                task.device["download_bps"] = count/max(.001,time.monotonic()-started)
                 progress(min(99, int(count * 100 / max(1, expected_size))))
         if count != expected_size or digest.hexdigest() != expected_hash:
             raise RuntimeError("下载大小或 SHA-256 校验失败，远端文件已保留")

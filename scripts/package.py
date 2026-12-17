@@ -7,7 +7,7 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
-parser.add_argument('--version', default='1.1.1')
+parser.add_argument('--version', default='1.3.0')
 parser.add_argument('--release-dir', type=Path)
 args = parser.parse_args()
 if not __import__('re').fullmatch(r'\d+\.\d+\.\d+', args.version):

@@ -1,6 +1,6 @@
 ﻿param(
     [string]$Python = "$PSScriptRoot\..\.venv\Scripts\python.exe",
-    [string]$OutputRoot = 'dist\v1.1.1'
+    [string]$OutputRoot = 'dist\v1.3.0'
 )
 $ErrorActionPreference = 'Stop'
 Push-Location "$PSScriptRoot\.."

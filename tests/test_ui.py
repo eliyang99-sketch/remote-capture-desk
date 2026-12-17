@@ -283,3 +283,29 @@ def test_rgos_editor_limits_and_cleanup_history(tmp_path, monkeypatch):
     task.device['cleanup']='done';task.state='取回失败，远端已清理'
     assert not window.protected_task(task)
     dialog.close();window.close()
+
+def test_close_cancel_and_drain(tmp_path,monkeypatch):
+    from capturedesk.ui import QMessageBox
+    app=QApplication.instance() or QApplication([])
+    store=Store(tmp_path)
+    s=Server(name="AC",host="192.0.2.5",device_type="rgos",interface="control-plane",remote_base="tmp:")
+    task=Task.create(s,CaptureOptions(),"batch",str(tmp_path))
+    win=MainWindow(store)
+    win.tasks[task.id]=task
+    win.show()
+    active={task.id}
+    monkeypatch.setattr(win.controller,"active_ids",lambda:active)
+    def choose(text):
+        def reply(box):
+            target=next(b for b in box.buttons() if b.text()==text)
+            target.click()
+            return 0
+        return reply
+    monkeypatch.setattr(QMessageBox,"exec",choose("取消退出"))
+    win.close()
+    assert win.isVisible() and not win.controller.draining.is_set()
+    monkeypatch.setattr(QMessageBox,"exec",choose("停止并取回后退出"))
+    win.close()
+    assert win.isVisible() and win.controller.draining.is_set()
+    active.clear()
+    pump_until(app,lambda:not win.isVisible())
